@@ -1910,7 +1910,7 @@
           <td class="no-print" style="white-space:nowrap;">
             <button class="btn btn-primary btn-sm" onclick="openVoucherPreview('${m.id}')" title="طباعة الإذن الرسمي">🖨 إذن</button>
             <button class="btn btn-wa btn-sm" onclick="sendWhatsApp('${m.id}')" title="إرسال واتساب">واتساب</button>
-            ${editable ? `<button class="btn btn-light btn-sm" onclick="openMovementModal('${m.itemId}','${m.type}','${m.id}')">تعديل</button>` : ''}
+            ${m.cancelled ? `<span class="badge badge-issue">ملغي (${m.cancelled.qty}) — ${m.cancelled.by}</span>` : editable ? `<button class="btn btn-light btn-sm" onclick="openMovementModal('${m.itemId}','${m.type}','${m.id}')">تعديل</button> <button class="btn btn-light btn-sm" style="color:#b91c1c" onclick="cancelMovement('${m.id}')">إلغاء</button>` : ''}
           </td>
         </tr>`;
       }).join('');
@@ -2107,16 +2107,17 @@
     // ====== PETTY CASH (السُلفة) ======
     function renderPetty() {
       const q = (document.getElementById('petty-search')?.value || '').trim().toLowerCase();
-      const list = (db.petty || []).filter(p => !q || `${p.voucher} ${p.item} ${p.vendor} ${p.notes}`.toLowerCase().includes(q));
-      const totalIn = (db.petty || []).filter(p => p.type === 'in').reduce((s, p) => s + Number(p.amount || 0), 0);
-      const totalOut = (db.petty || []).filter(p => p.type === 'out').reduce((s, p) => s + Number(p.amount || 0), 0);
+      const mine = pettyList();
+      const list = mine.filter(p => !q || `${p.voucher} ${p.item} ${p.vendor} ${p.notes}`.toLowerCase().includes(q));
+      const totalIn = mine.filter(p => p.type === 'in').reduce((s, p) => s + Number(p.amount || 0), 0);
+      const totalOut = mine.filter(p => p.type === 'out').reduce((s, p) => s + Number(p.amount || 0), 0);
 
       const statsEl = document.getElementById('petty-stats');
       if (statsEl) {
         statsEl.innerHTML = `
           <div class="stat-card red"><div class="label">إجمالي مشتريات السُلفة (إضافة)</div><div class="val">${totalIn.toFixed(2)} ج.م</div></div>
           <div class="stat-card blue"><div class="label">إجمالي المنصرف من السُلفة (صرف)</div><div class="val">${totalOut.toFixed(2)} ج.م</div></div>
-          <div class="stat-card"><div class="label">عدد حركات السُلفة</div><div class="val">${(db.petty || []).length}</div></div>
+          <div class="stat-card"><div class="label">عدد حركات السُلفة</div><div class="val">${mine.length}</div></div>
         `;
       }
 
@@ -2137,7 +2138,7 @@
           <td>${p.vendor || '-'}</td>
           <td><strong>${Number(p.amount || 0).toFixed(2)} ج.م</strong></td>
           <td>${p.notes || '-'}</td>
-          <td class="no-print"><button class="btn btn-light btn-sm" onclick="openPettyModal('${p.type}','${p.id}')">تعديل</button></td>
+          <td class="no-print">${canEditWarehouse(p.whId || 'wh1') ? `<button class="btn btn-light btn-sm" onclick="openPettyModal('${p.type}','${p.id}')">تعديل</button>` : ''}</td>
         </tr>`;
       }).join('');
     }
@@ -2175,6 +2176,7 @@
       if (!item || amount <= 0) return showToast('يرجى إدخال الصنف والمبلغ');
       const obj = {
         id: id || ('p' + Date.now()),
+        whId: pettyWhFor(id),
         type: document.getElementById('petty-type').value,
         item,
         qty: document.getElementById('petty-qty').value.trim(),
@@ -2866,7 +2868,7 @@
 
     function exportPettyCSV() {
       const rows = [['التاريخ','رقم الإذن','الصنف','النوع','الكمية','المحل/المورد','التكلفة','ملاحظات']];
-      (db.petty || []).forEach(p => rows.push([p.date, p.voucher, p.item, p.type === 'in' ? 'إضافة' : 'صرف', p.qty, p.vendor, p.amount, p.notes]));
+      pettyList().forEach(p => rows.push([p.date, p.voucher, p.item, p.type === 'in' ? 'إضافة' : 'صرف', p.qty, p.vendor, p.amount, p.notes]));
       downloadCSV('petty_cash.csv', rows);
     }
 
@@ -3029,6 +3031,69 @@
   setInterval(sync, 30000);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   enter().catch(fail);
+})();
+</script>
+<script>
+/* ===== الصلاحيات، سلفة لكل مخزن، وإلغاء الإذن ===== */
+const pettyList = () => (db.petty || []).filter(p => {
+  const w = p.whId || 'wh1';
+  if (currentUser?.role === 'store') return w === currentUser.whId;
+  const sel = document.getElementById('petty-wh'); return !sel || !sel.value || w === sel.value;
+});
+function pettyWhFor(id) {
+  const old = (db.petty || []).find(x => x.id === id);
+  if (old) return old.whId || 'wh1';
+  return currentUser.role === 'store' ? currentUser.whId : (document.getElementById('petty-wh')?.value || 'wh1');
+}
+function cancelMovement(id) {
+  const m = db.movements.find(x => x.id === id); if (!m || m.cancelled) return;
+  if (!canEditWarehouse(m.whId)) return showToast('مفيش صلاحية على المخزن ده');
+  if (m.transfer && currentUser.role !== 'admin') return showToast('إلغاء التحويل للمدير (إذن الصرف وإذن الإضافة)');
+  const it = db.items.find(x => x.id === m.itemId); if (!it) return showToast('الصنف غير موجود');
+  const q = Number(it.qty) + (m.type === 'add' ? -Number(m.qty) : Number(m.qty));
+  if (q < 0) return showToast('مينفعش: الكمية المضافة اتصرف منها، والرصيد هيبقى بالسالب');
+  const reason = (prompt('سبب إلغاء الإذن؟') || '').trim(); if (!reason) return;
+  it.qty = q;
+  m.cancelled = { qty: m.qty, by: currentUser.name, at: new Date().toISOString(), reason };
+  m.qty = 0; m.notes = `ملغي: ${reason.replace(/[<>]/g, '')}` + (m.notes ? ` | ${m.notes}` : '');
+  saveDB(); renderAll(); showToast('تم إلغاء الإذن ورجع الرصيد');
+}
+(() => {
+  const deny = msg => showToast(msg || 'مفيش صلاحية');
+  const role = () => currentUser?.role, writer = () => role() === 'admin' || role() === 'store';
+  const guard = (name, ok) => { const f = window[name]; if (typeof f === 'function') window[name] = function (...a) { if (!ok(...a)) return deny(); return f.apply(this, a); }; };
+  ['openItemModal', 'openStagnantModal', 'addStagnantFromSettings', 'saveStagnantItem', 'removeStagnant', 'openTransferModal'].forEach(n => guard(n, writer));
+  ['saveWarehouse', 'openWhModal', 'saveSettings', 'restoreBackup', 'importMovementsOnly', 'resetDemoData', 'confirmResetDemoData'].forEach(n => guard(n, () => role() === 'admin'));
+  const val = id => document.getElementById(id)?.value;
+  const itemOk = id => { const it = db.items.find(x => x.id === id); return !!it && canEditWarehouse(it.whId); };
+  guard('openMovementModal', (itemId, type, id) => writer() && itemOk(itemId) && !db.movements.find(m => m.id === id)?.cancelled);
+  guard('saveMovement', () => writer() && itemOk(val('mv-item-id')));
+  guard('saveItem', () => writer() && canEditWarehouse(val('item-wh')));
+  const pettyOk = id => writer() && (!id || canEditWarehouse((db.petty || []).find(x => x.id === id)?.whId || 'wh1'));
+  guard('openPettyModal', (type, id) => pettyOk(id));
+  guard('savePetty', () => pettyOk(val('petty-id')));
+  /* القارئ: أزرار التعديل كلها مخفية */
+  const css = document.createElement('style');
+  css.textContent = ['openItemModal', 'openMovementModal', 'openPettyModal', 'openTransferModal', 'openStagnantModal', 'addStagnantFromSettings', 'removeStagnant', 'openWhModal', 'cancelMovement'].map(n => `body.ro [onclick^="${n}"]`).join(',') + '{display:none !important}';
+  document.head.appendChild(css);
+  const draw = renderPetty;
+  renderPetty = function () {
+    document.body.classList.toggle('ro', !writer());
+    const body = document.getElementById('petty-tbody'), table = body?.closest('table');
+    if (table && !document.getElementById('petty-wh') && db.warehouses.length) {
+      table.insertAdjacentHTML('beforebegin', '<select id="petty-wh" class="no-print" style="margin-bottom:8px;" onchange="renderPetty()"></select>');
+    }
+    const sel = document.getElementById('petty-wh');
+    if (sel) {
+      const keep = sel.value || 'wh1';
+      sel.replaceChildren(...db.warehouses.map(w => new Option('سُلفة ' + w.name, w.id)));
+      sel.value = role() === 'store' ? currentUser.whId : keep;
+      sel.disabled = role() === 'store';
+    }
+    draw();
+  };
+  const all = renderAll;
+  renderAll = function () { document.body.classList.toggle('ro', !writer()); all.apply(this, arguments); renderPetty(); };
 })();
 </script>
 </body>
